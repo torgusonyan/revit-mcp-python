@@ -341,6 +341,25 @@ def register_family_creation_routes(api):
                     "parametric": parametric,
                 }
 
+                # A brand-new family document created from a template has NO
+                # family type yet. FamilyManager.Set() sets a value for the
+                # CURRENT type, so without a type it throws "There is no current
+                # type." Create one before adding/setting any parameters. This
+                # is required even for non-parametric families so the .rfa is
+                # valid and loadable.
+                try:
+                    if fm.CurrentType is None:
+                        fm.NewType(family_name)
+                except Exception as nte:
+                    try:
+                        fm.NewType(family_name)
+                    except Exception as nte2:
+                        warnings.append(
+                            "NewType failed ({} / {}); parameter values may not set.".format(
+                                str(nte), str(nte2)
+                            )
+                        )
+
                 # ---- Add parameters + labeled dimensions ----------------
                 if parametric:
                     length_spec = _length_type_id()
