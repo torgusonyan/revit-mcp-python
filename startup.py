@@ -41,6 +41,10 @@ def register_routes():
 
         register_code_execution_routes(api)
 
+        from revit_mcp.family_creation import register_family_creation_routes
+
+        register_family_creation_routes(api)
+
         logger.info("All MCP routes registered successfully")
 
     except Exception as e:

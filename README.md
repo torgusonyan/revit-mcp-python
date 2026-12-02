@@ -1,5 +1,16 @@
 # Revit MCP Python
 
+> **This is a fork of [tillbaum/revit-mcp-python](https://github.com/tillbaum/revit-mcp-python)**
+> by Juan D. Rodriguez and Jean-Marc Couffin (MIT License). All credit for the
+> original pyRevit + MCP bridge and its tools goes to them.
+>
+> **What this fork adds:** tools to author **new parametric family (`.rfa`) files**
+> from scratch — `create_parametric_box` and `list_family_templates` — plus a
+> Windows setup guide ([`SETUP_WINDOWS.md`](SETUP_WINDOWS.md)) for Revit 2026 +
+> Claude Desktop, with all dimensions in metric (mm). See
+> [`revit_mcp/family_creation.py`](revit_mcp/family_creation.py) and
+> [`tools/family_creation_tools.py`](tools/family_creation_tools.py).
+
 ## A pyRevit-oriented implementation of the Model Context Protocol (MCP) for Autodesk Revit
 
 ## **How?**
