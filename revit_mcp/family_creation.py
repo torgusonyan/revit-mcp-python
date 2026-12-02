@@ -118,6 +118,24 @@ def _find_family_template(app, preferred_names):
     return found[0]
 
 
+def _get_app(doc):
+    """Return the Revit Application object.
+
+    The pyRevit Routes handler receives `doc` (the active document), and
+    `doc.Application` is the reliable way to reach the Application. The
+    `__revit__` global is NOT guaranteed to exist in the Routes execution
+    context — relying on it raises NameError on the first line and makes the
+    whole route fail with an opaque/blank error. Prefer doc.Application and
+    only fall back to __revit__ if doc is unavailable.
+    """
+    if doc is not None:
+        return doc.Application
+    try:
+        return __revit__.Application  # noqa: F821
+    except Exception:
+        raise RuntimeError("No active document and __revit__ is unavailable")
+
+
 def register_family_creation_routes(api):
     """Register all family-authoring routes with the API."""
 
@@ -129,7 +147,7 @@ def register_family_creation_routes(api):
         family, since template availability varies by install/locale.
         """
         try:
-            app = __revit__.Application  # noqa: F821  (pyRevit global)
+            app = _get_app(doc)
             path = None
             try:
                 path = app.FamilyTemplatePath
@@ -193,7 +211,7 @@ def register_family_creation_routes(api):
         }
         """
         try:
-            app = __revit__.Application  # noqa: F821
+            app = _get_app(doc)
 
             # ---- Parse + validate request -------------------------------
             if not request or not request.data:
