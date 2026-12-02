@@ -4,6 +4,23 @@ Revit MCP Extension Startup
 Registers all MCP routes and initializes the API
 """
 
+import os
+import sys
+
+# Ensure this extension's own folder is on sys.path so that the local
+# `revit_mcp` package can be imported regardless of how pyRevit loads this
+# startup script. Without this, imports like `from revit_mcp.status import ...`
+# raise "No module named revit_mcp.status" and NO routes get registered,
+# which surfaces downstream as "Route does not exist: GET revit_mcp/status/".
+_EXT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PKG_DIR = os.path.join(_EXT_DIR, "revit_mcp")
+# Extension root → lets `from revit_mcp.x import ...` and `from .utils import ...` work.
+# revit_mcp folder → lets the bare `from utils import ...` style (used by several
+# modules) resolve. Both are needed because the modules mix import styles.
+for _p in (_EXT_DIR, _PKG_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 from pyrevit import routes
 import logging
 
