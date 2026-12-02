@@ -89,21 +89,28 @@ Troubleshooting below.
 {
   "mcpServers": {
     "Revit Connector": {
-      "command": "uv",
+      "command": "C:\\Users\\User\\.local\\bin\\uv.exe",
       "args": [
         "run",
         "--with",
-        "mcp[cli]",
+        "mcp[cli]<2",
         "--with",
         "httpx",
         "mcp",
         "run",
-        "C:\\Users\\User\\Documents\\revit-mcp-python\\main.py"
+        "C:\\Users\\User\\Documents\\Revit_MCP\\revit-mcp-python.extension\\main.py"
       ]
     }
   }
 }
 ```
+
+Two important details learned from real setup:
+- **Use the full path to `uv.exe`** (`C:\\Users\\User\\.local\\bin\\uv.exe`), not just `"uv"` —
+  Claude Desktop launches with a limited PATH and often cannot find bare `uv`.
+- **Pin `mcp[cli]<2`** — `main.py` uses the v1 API (`mcp.server.fastmcp.FastMCP`).
+  mcp 2.x renamed `FastMCP` to `MCPServer` and breaks the code, so cap below v2.
+- The `main.py` path includes the `.extension` folder name; match your actual folder.
 
 3. Save the file and **fully quit and reopen Claude Desktop** (use the tray icon →
    Quit, not just the window X).

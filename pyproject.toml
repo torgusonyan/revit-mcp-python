@@ -5,5 +5,8 @@ description = "Simple MCP implementation for Revit"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp[cli]>=1.9.0",
+    # Pin to mcp v1.x: main.py uses the v1 API (mcp.server.fastmcp.FastMCP).
+    # mcp 2.x renamed FastMCP -> MCPServer and breaks this code, so cap below 2.
+    "mcp[cli]>=1.9.0,<2",
+    "httpx",
 ]
