@@ -5,8 +5,20 @@ Exposes tools that create NEW loadable families (.rfa) from scratch in Revit,
 including a metric parametric box. All dimensions are in MILLIMETRES.
 """
 
+import json
+
 from mcp.server.fastmcp import Context
-from .utils import format_response
+
+
+def _as_text(response):
+    """Return the full JSON reply so the client sees every field.
+
+    The shared format_response() helper only shows message/result/data, which
+    hid the template list, the flex results and the warnings.
+    """
+    if isinstance(response, dict):
+        return json.dumps(response, indent=2, ensure_ascii=False)
+    return str(response)
 
 
 def register_family_creation_tools(mcp, revit_get, revit_post):
@@ -15,13 +27,11 @@ def register_family_creation_tools(mcp, revit_get, revit_post):
     @mcp.tool()
     async def list_family_templates(ctx: Context = None) -> str:
         """
-        List the Revit family templates (.rft) installed on this machine.
-
-        Use this first if create_parametric_box reports it cannot find a
-        template, then pass one of the returned paths as `template_path`.
+        List the Revit family templates (.rft) on this machine and show which
+        one create_parametric_box will use ("selected_template").
         """
         response = await revit_get("/list_family_templates/", ctx)
-        return format_response(response)
+        return _as_text(response)
 
     @mcp.tool()
     async def create_parametric_box(
@@ -36,30 +46,30 @@ def register_family_creation_tools(mcp, revit_get, revit_post):
         ctx: Context = None,
     ) -> str:
         """
-        Author a NEW parametric box family (Generic Model) and optionally load
-        it into the active Revit project. All dimensions are in MILLIMETRES.
+        Create a NEW box family (Generic Model), save it as .rfa and load it
+        into the open Revit project. All dimensions are in MILLIMETRES.
 
-        The box is built from a rectangular extrusion centred on the family
-        origin. When `parametric` is true, Width/Depth/Height become family
-        parameters; Height is driven directly by the extrusion so it always
-        flexes, and Width/Depth are labeled via plan dimensions where possible
-        (any in-plane labeling that fails is reported as a warning while the
-        family stays valid and usable).
+        The origin is the centre of the box's bottom face. With parametric=true
+        the family gets Width, Depth and Height type parameters. Each one is
+        flex-tested (set to 125 %, measured, restored); the reply's
+        "parametric" field says which ones really drive the geometry and
+        whether the box stays centred. A failed parametric step is rolled back
+        on its own, so the box is still created, saved and loaded.
 
         Args:
-            family_name: Name for the new family (and default .rfa filename).
+            family_name: Family name and .rfa file name.
             width: Box width in millimetres (X). Default 600.
             depth: Box depth in millimetres (Y). Default 400.
             height: Box height in millimetres (Z). Default 900.
-            parametric: If true, add flexing Width/Depth/Height parameters.
-            load_into_project: If true, load the saved family into the open project.
-            save_path: Absolute .rfa path to save to. If empty, saves to %TEMP%.
-            template_path: Explicit .rft template path. If empty, a metric
-                Generic Model template is auto-located.
+            parametric: Add Width/Depth/Height parameters.
+            load_into_project: Load the saved family into the open project.
+            save_path: Absolute .rfa path. Empty = %TEMP%\\<family_name>.rfa.
+            template_path: Absolute .rft path. Empty = Metric Generic Model.rft
+                (matched by exact file name).
 
         Returns:
-            A summary including where the .rfa was saved, which parameters were
-            created, flex-test results, and any warnings worth reviewing.
+            JSON with "summary", "parametric", "saved_to",
+            "loaded_into_project", per-step "stages" and any "warnings".
         """
         payload = {
             "family_name": family_name,
@@ -75,4 +85,4 @@ def register_family_creation_tools(mcp, revit_get, revit_post):
             payload["template_path"] = template_path
 
         response = await revit_post("/create_parametric_box/", payload, ctx)
-        return format_response(response)
+        return _as_text(response)

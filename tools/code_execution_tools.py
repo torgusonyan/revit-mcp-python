@@ -12,45 +12,52 @@ def register_code_execution_tools(mcp, revit_get, revit_post, revit_image=None):
 
     @mcp.tool()
     async def execute_revit_code(
-        code: str, description: str = "Code execution", ctx: Context = None
+        code: str,
+        description: str = "Code execution",
+        use_transaction: bool = True,
+        ctx: Context = None,
     ) -> str:
         """
-        Execute IronPython code directly in Revit context.
+        Run IronPython 2.7 code inside Revit. Use this to read or change ANY
+        element: parameters, walls, floors, views, sheets, families, and so on.
 
-        This tool allows you to send IronPython 2.7.12 code to be executed inside Revit.
-        The code has access to:
-        - doc: The active Revit document
-        - DB: Revit API Database namespace
-        - revit: pyRevit module
-        - print: Function to output text (returned in response)
+        Available names: doc (active document), app (Revit Application),
+        DB (Autodesk.Revit.DB), revit (pyRevit module). Only what the code
+        prints is returned, so print every result you need.
+        IronPython 2.7 rules: no f-strings; use "{}".format(...).
+        Lengths in the Revit API are in feet (mm / 304.8).
 
-        Use this when the existing MCP tools cannot accomplish what you need.
+        Transactions:
+        - use_transaction=True (default): the code already runs inside one
+          transaction on doc. Do NOT create your own Transaction.
+        - use_transaction=False: no transaction is opened. The code must open
+          its own. Required for doc.EditFamily, family.LoadFamily and
+          app.NewFamilyDocument.
+
+        Revit warnings are dismissed automatically and listed in the result.
+        If Revit reports an error, all changes from the call are rolled back.
+        Every committed change can be undone in Revit with Ctrl+Z.
 
         Args:
-            code: The IronPython code to execute (as a string)
-            description: Optional description of what the code does
-            ctx: MCP context for logging
-
-        Returns:
-            Execution results including any output or errors
+            code: The IronPython code to execute.
+            description: Short description; also used as the undo entry name.
+            use_transaction: See "Transactions" above.
 
         Example:
-            code = '''
-                    # encoding: utf-8
-                    # Hello World example
-                    print("Hello from Revit!")
-                    from pyrevit import revit, DB, forms, script
-                    output = script.get_output()
-                    output.close_others()
-                    doc = revit.doc
-                    print("Document title:", doc.Title)
-                    print("Number of walls:", len(list(DB.FilteredElementCollector(doc).OfCategory(DB.BuiltInCategory.OST_Walls).WhereElementIsNotElementType())))
-                    collector = DB.FilteredElementCollector(doc).OfClass(DB.TextNoteType).ToElements()
-                    print("Number of text note types:", len(collector))
-                    '''
+            walls = DB.FilteredElementCollector(doc).OfCategory(
+                DB.BuiltInCategory.OST_Walls).WhereElementIsNotElementType().ToElements()
+            for w in walls:
+                p = w.LookupParameter("Comments")
+                if p and not p.IsReadOnly:
+                    p.Set("checked by MCP")
+            print("Updated {} walls".format(len(walls)))
         """
         try:
-            payload = {"code": code, "description": description}
+            payload = {
+                "code": code,
+                "description": description,
+                "use_transaction": use_transaction,
+            }
 
             if ctx:
                 ctx.info("Executing code: {}".format(description))

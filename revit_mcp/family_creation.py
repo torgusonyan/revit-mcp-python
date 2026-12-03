@@ -1,28 +1,38 @@
 # -*- coding: UTF-8 -*-
 """
 Family Creation Module for Revit MCP
-Authors NEW loadable families (.rfa) from scratch, with optional parametric
-dimensions that actually flex (dimensions labeled to family parameters).
+Authors NEW loadable families (.rfa) from scratch.
 
-This is the hard case that most Revit MCP servers do not cover. The approach:
-    1. Open a new family document from a .rft template (Generic Model, metric).
-    2. Draw a rectangular extrusion on a work plane.
-    3. Add family parameters (Width / Depth / Height) in metric length units.
-    4. Create dimensions between the extrusion's reference geometry and LABEL
-       them with the parameters, so changing a parameter flexes the geometry.
-    5. Flex-test the parameters, then save the .rfa and optionally load it into
-       the active project document.
+create_parametric_box builds the family in separate steps. Each step runs in
+its own transaction with a failure collector, so Revit never opens a dialog
+and a failed optional step is rolled back on its own:
 
-Units: all incoming dimensions are MILLIMETRES (metric). Revit's internal
-length unit is decimal feet, so every mm value is converted on the way in.
+    1. core        family type + box extrusion (required)
+    2. height      Height parameter drives the extrusion end
+    3. width_depth reference planes locked to the box sides, labeled
+                   Width/Depth dimensions between them
+    4. centering   EQ dimensions so the box grows evenly around its origin
 
-NOTE: Family authoring via the API is finicky. The two classic failure points
-are (a) NewExtrusion throwing a managed exception (bad sketch plane / open or
-non-coplanar curve loop) and (b) labeling a dimension that is not valid. Both
-are guarded and reported verbosely so failures are debuggable from the client.
+Every parametric step ends with a flex check: it sets the parameter to 125 %,
+measures the box, and restores the value. A step only counts as working if
+the measured size actually changed. After the steps, the .rfa is saved and
+loaded into the open project.
+
+Units: all incoming dimensions are MILLIMETRES. Revit works in decimal feet.
+IronPython 2.7 compatible (no f-strings).
 """
 
 from pyrevit import routes, revit, DB
+from .family_helpers import (
+    TOOL_VERSION,
+    mm_to_ft,
+    ft_to_mm,
+    collect_template_paths,
+    pick_generic_model_template,
+    generic_model_candidates,
+    is_conceptual_template,
+)
+from .revit_failures import attach_failure_collector
 import os
 import json
 import traceback
@@ -30,104 +40,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# --- Unit helpers -----------------------------------------------------------
-
-MM_PER_FOOT = 304.8
-
-
-def mm_to_ft(value_mm):
-    """Convert a millimetre value to Revit internal units (decimal feet)."""
-    return float(value_mm) / MM_PER_FOOT
+_FLEX_FACTOR = 1.25
+_TOLERANCE_FT = 0.001  # about 0.3 mm
+_SIDES = ("left", "right", "front", "back")
 
 
-def _length_type_id():
-    """Return the ForgeTypeId / parameter type to use for a length parameter.
-
-    Revit 2022+ uses ForgeTypeId (SpecTypeId). Older API used ParameterType.
-    We try the modern path first and fall back for safety.
-    """
-    try:
-        # Revit 2022+ : SpecTypeId.Length
-        return DB.SpecTypeId.Length
-    except Exception:
-        # Legacy fallback
-        return DB.ParameterType.Length
-
-
-def _find_family_template(app, preferred_names):
-    """Locate a .rft family template on disk.
-
-    Revit's family templates live under the Family Templates path exposed by
-    the Application. We look for a metric Generic Model template first.
-
-    Args:
-        app: the Revit Application object
-        preferred_names: ordered list of filename fragments to prefer
-
-    Returns:
-        str: absolute path to a .rft file, or None if nothing was found.
-    """
-    search_roots = []
-
-    # Application-reported family template path (most reliable)
-    try:
-        tpath = app.FamilyTemplatePath
-        if tpath and os.path.isdir(tpath):
-            search_roots.append(tpath)
-    except Exception as e:
-        logger.warning("Could not read FamilyTemplatePath: {}".format(str(e)))
-
-    # Common fallback locations
-    version = None
-    try:
-        version = app.VersionNumber  # e.g. "2026"
-    except Exception:
-        version = "2026"
-
-    for base in [
-        r"C:\ProgramData\Autodesk\RVT {}\Family Templates".format(version),
-        r"C:\ProgramData\Autodesk\RVT {}\Family Templates\English".format(version),
-        r"C:\ProgramData\Autodesk\RVT {}\Family Templates\English-Imperial".format(version),
-        r"C:\ProgramData\Autodesk\RVT {}\Family Templates\English_I".format(version),
-    ]:
-        if os.path.isdir(base):
-            search_roots.append(base)
-
-    # Walk each root looking for the preferred template names
-    found = []
-    for root in search_roots:
-        try:
-            for dirpath, _dirnames, filenames in os.walk(root):
-                for fn in filenames:
-                    if fn.lower().endswith(".rft"):
-                        found.append(os.path.join(dirpath, fn))
-        except Exception:
-            continue
-
-    if not found:
-        return None
-
-    # Prefer a metric generic model template by name
-    lowered = [(p, os.path.basename(p).lower()) for p in found]
-    for frag in preferred_names:
-        for path, name in lowered:
-            if frag in name:
-                return path
-
-    # Otherwise return the first .rft we found
-    return found[0]
+# --- Small helpers ----------------------------------------------------------
 
 
 def _get_app(doc):
-    """Return the Revit Application object.
-
-    The pyRevit Routes handler receives `doc` (the active document), and
-    `doc.Application` is the reliable way to reach the Application. The
-    `__revit__` global is NOT guaranteed to exist in the Routes execution
-    context — relying on it raises NameError on the first line and makes the
-    whole route fail with an opaque/blank error. Prefer doc.Application and
-    only fall back to __revit__ if doc is unavailable.
-    """
+    """Return the Revit Application object from the route's document."""
     if doc is not None:
         return doc.Application
     try:
@@ -136,468 +58,583 @@ def _get_app(doc):
         raise RuntimeError("No active document and __revit__ is unavailable")
 
 
+def _template_roots(app):
+    """Folders to search for .rft templates, most specific first."""
+    roots = []
+    try:
+        if app.FamilyTemplatePath:
+            roots.append(app.FamilyTemplatePath)
+    except Exception:
+        pass
+    version = "2026"
+    try:
+        version = app.VersionNumber
+    except Exception:
+        pass
+    roots.append(r"C:\ProgramData\Autodesk\RVT {}\Family Templates".format(version))
+    return roots
+
+
+def _parse_request(request):
+    """Return the JSON body as a dict, or None if it is missing or invalid."""
+    if not request or not request.data:
+        return None
+    data = json.loads(request.data) if isinstance(request.data, str) else request.data
+    return data if isinstance(data, dict) else None
+
+
+def _safe_file_name(name):
+    for ch in '\\/:*?"<>|':
+        name = name.replace(ch, "_")
+    return name.strip() or "MCP_Family"
+
+
+def _error(message, status, **extra):
+    data = {"status": "error", "error": message, "tool_version": TOOL_VERSION}
+    data.update(extra)
+    return routes.make_response(data=data, status=status)
+
+
+def _run_stage(fam_doc, name, step, stages):
+    """Run step() in its own transaction on fam_doc. Never raises.
+
+    Appends a report entry to `stages` and returns True if the step committed.
+    """
+    entry = {"stage": name, "ok": False}
+    t = DB.Transaction(fam_doc, "MCP: {}".format(name))
+    collector = None
+    try:
+        t.Start()
+        collector = attach_failure_collector(t)
+        detail = step()
+        status = t.Commit()
+        if status == DB.TransactionStatus.Committed:
+            entry["ok"] = True
+            if detail:
+                entry["detail"] = detail
+        else:
+            entry["error"] = "Revit rolled this step back ({})".format(status)
+    except Exception as e:
+        try:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
+        except Exception:
+            pass
+        entry["error"] = str(e) or type(e).__name__
+        entry["traceback"] = traceback.format_exc()
+    if collector is not None and collector.messages:
+        entry["revit_messages"] = collector.messages
+    stages.append(entry)
+    return entry["ok"]
+
+
+# --- Geometry ---------------------------------------------------------------
+
+
+def _make_box_extrusion(fam_doc, w, d, h):
+    """Rectangular extrusion centred on the origin, from z=0 up to h."""
+    hx = w / 2.0
+    hy = d / 2.0
+    corners = [
+        DB.XYZ(-hx, -hy, 0),
+        DB.XYZ(hx, -hy, 0),
+        DB.XYZ(hx, hy, 0),
+        DB.XYZ(-hx, hy, 0),
+    ]
+    loop = DB.CurveArray()
+    for i in range(4):
+        loop.Append(DB.Line.CreateBound(corners[i], corners[(i + 1) % 4]))
+    profile = DB.CurveArrArray()
+    profile.Append(loop)
+    plane = DB.Plane.CreateByNormalAndOrigin(DB.XYZ(0, 0, 1), DB.XYZ(0, 0, 0))
+    sketch_plane = DB.SketchPlane.Create(fam_doc, plane)
+    extrusion = fam_doc.FamilyCreate.NewExtrusion(True, profile, sketch_plane, h)
+    fam_doc.Regenerate()
+    return extrusion
+
+
+def _extents(element):
+    bb = element.get_BoundingBox(None)
+    if bb is None:
+        raise RuntimeError("Revit could not measure the box")
+    return bb.Min, bb.Max
+
+
+def _size(element, axis):
+    low, high = _extents(element)
+    return getattr(high, axis) - getattr(low, axis)
+
+
+def _center(element, axis):
+    low, high = _extents(element)
+    return (getattr(high, axis) + getattr(low, axis)) / 2.0
+
+
+def _flex_check(fam_doc, fm, param, base_value, element, axis, keep_centered=False):
+    """Set param to 125 %, measure, restore. Raise if the box did not follow."""
+    name = param.Definition.Name
+    target = base_value * _FLEX_FACTOR
+    fm.Set(param, target)
+    fam_doc.Regenerate()
+    measured = _size(element, axis)
+    centered = abs(_center(element, axis)) < _TOLERANCE_FT
+    fm.Set(param, base_value)
+    fam_doc.Regenerate()
+    restored = _size(element, axis)
+    if abs(measured - target) > _TOLERANCE_FT:
+        raise RuntimeError(
+            "{} did not change the box: expected {:.1f} mm, measured {:.1f} mm".format(
+                name, ft_to_mm(target), ft_to_mm(measured)
+            )
+        )
+    if abs(restored - base_value) > _TOLERANCE_FT:
+        raise RuntimeError(
+            "{} did not return to {:.1f} mm (measured {:.1f} mm)".format(
+                name, ft_to_mm(base_value), ft_to_mm(restored)
+            )
+        )
+    if keep_centered and not centered:
+        raise RuntimeError("{} changed the box but it did not stay centred".format(name))
+    return "{} {:.0f} -> {:.0f} -> {:.0f} mm".format(
+        name, ft_to_mm(base_value), ft_to_mm(measured), ft_to_mm(restored)
+    )
+
+
+def _length_param(fm, name):
+    """Return the type parameter `name`, creating it as a Length if needed."""
+    try:
+        existing = fm.get_Parameter(name)
+    except Exception:
+        existing = None
+    if existing is not None:
+        return existing
+    return fm.AddParameter(name, DB.GroupTypeId.Geometry, DB.SpecTypeId.Length, False)
+
+
+def _plan_view(fam_doc):
+    for view in DB.FilteredElementCollector(fam_doc).OfClass(DB.ViewPlan):
+        try:
+            if not view.IsTemplate and view.ViewType == DB.ViewType.FloorPlan:
+                return view
+        except Exception:
+            continue
+    return None
+
+
+def _side_of_face(face):
+    """'left'/'right'/'front'/'back' for a vertical box face, else None."""
+    normal = getattr(face, "FaceNormal", None)
+    origin = getattr(face, "Origin", None)
+    if normal is None or origin is None:
+        return None
+    if abs(abs(normal.X) - 1.0) < 1e-6:
+        return "right" if origin.X > 0 else "left"
+    if abs(abs(normal.Y) - 1.0) < 1e-6:
+        return "back" if origin.Y > 0 else "front"
+    return None
+
+
+def _side_faces(extrusion):
+    """Face references of the four vertical box sides, keyed by side."""
+    options = DB.Options()
+    options.ComputeReferences = True
+    faces = {}
+    for geom in extrusion.get_Geometry(options):
+        if not isinstance(geom, DB.Solid) or geom.Faces.Size == 0:
+            continue
+        for face in geom.Faces:
+            side = _side_of_face(face)
+            if side and side not in faces and face.Reference is not None:
+                faces[side] = face.Reference
+    return faces
+
+
+def _center_planes(fam_doc, own_planes):
+    """The template's Center (Left/Right) and Center (Front/Back) planes."""
+    own_ids = set(p.Id.ToString() for p in own_planes)
+    left_right = None
+    front_back = None
+    for rp in DB.FilteredElementCollector(fam_doc).OfClass(DB.ReferencePlane):
+        if rp.Id.ToString() in own_ids:
+            continue
+        normal = rp.Normal
+        bubble = rp.BubbleEnd
+        if left_right is None and abs(abs(normal.X) - 1.0) < 1e-6 and abs(bubble.X) < 1e-6:
+            left_right = rp
+        elif front_back is None and abs(abs(normal.Y) - 1.0) < 1e-6 and abs(bubble.Y) < 1e-6:
+            front_back = rp
+    return left_right, front_back
+
+
+def _dimension(create, view, refs, start, end):
+    array = DB.ReferenceArray()
+    for ref in refs:
+        array.Append(ref)
+    return create.NewDimension(view, DB.Line.CreateBound(start, end), array)
+
+
+# --- Steps ------------------------------------------------------------------
+
+
+def _core_step(fam_doc, type_name, w, d, h, box):
+    fm = fam_doc.FamilyManager
+    # A new family from a template has no type, and FamilyManager.Set()
+    # fails with "There is no current type" until one exists.
+    if fm.CurrentType is None:
+        fm.NewType(type_name)
+    box["extrusion"] = _make_box_extrusion(fam_doc, w, d, h)
+    return "family type and {:.0f} x {:.0f} x {:.0f} mm box".format(
+        ft_to_mm(w), ft_to_mm(d), ft_to_mm(h)
+    )
+
+
+def _height_step(fam_doc, extrusion, h):
+    fm = fam_doc.FamilyManager
+    p_height = _length_param(fm, "Height")
+    fm.Set(p_height, h)
+    end_param = extrusion.get_Parameter(DB.BuiltInParameter.EXTRUSION_END_PARAM)
+    if end_param is None:
+        raise RuntimeError("the extrusion has no End parameter")
+    fm.AssociateElementParameterToFamilyParameter(end_param, p_height)
+    fam_doc.Regenerate()
+    return _flex_check(fam_doc, fm, p_height, h, extrusion, "Z")
+
+
+def _width_depth_step(fam_doc, extrusion, w, d, planes):
+    fm = fam_doc.FamilyManager
+    create = fam_doc.FamilyCreate
+    view = _plan_view(fam_doc)
+    if view is None:
+        raise RuntimeError("the family has no floor plan view to dimension in")
+
+    hx = w / 2.0
+    hy = d / 2.0
+    reach = max(w, d)
+    up = DB.XYZ(0, 0, 1)
+    planes["left"] = create.NewReferencePlane(
+        DB.XYZ(-hx, -hy - reach, 0), DB.XYZ(-hx, hy + reach, 0), up, view
+    )
+    planes["right"] = create.NewReferencePlane(
+        DB.XYZ(hx, -hy - reach, 0), DB.XYZ(hx, hy + reach, 0), up, view
+    )
+    planes["front"] = create.NewReferencePlane(
+        DB.XYZ(-hx - reach, -hy, 0), DB.XYZ(hx + reach, -hy, 0), up, view
+    )
+    planes["back"] = create.NewReferencePlane(
+        DB.XYZ(-hx - reach, hy, 0), DB.XYZ(hx + reach, hy, 0), up, view
+    )
+    for side in _SIDES:
+        try:
+            planes[side].Name = side.capitalize()
+        except Exception:
+            pass
+    fam_doc.Regenerate()
+
+    faces = _side_faces(extrusion)
+    missing = [s for s in _SIDES if s not in faces]
+    if missing:
+        raise RuntimeError("could not find the box faces: {}".format(", ".join(missing)))
+    for side in _SIDES:
+        create.NewAlignment(view, planes[side].GetReference(), faces[side])
+    fam_doc.Regenerate()
+
+    p_width = _length_param(fm, "Width")
+    p_depth = _length_param(fm, "Depth")
+    fm.Set(p_width, w)
+    fm.Set(p_depth, d)
+
+    gap = reach / 2.0
+    width_dim = _dimension(
+        create,
+        view,
+        [planes["left"].GetReference(), planes["right"].GetReference()],
+        DB.XYZ(-hx, -hy - gap, 0),
+        DB.XYZ(hx, -hy - gap, 0),
+    )
+    width_dim.FamilyLabel = p_width
+    depth_dim = _dimension(
+        create,
+        view,
+        [planes["front"].GetReference(), planes["back"].GetReference()],
+        DB.XYZ(hx + gap, -hy, 0),
+        DB.XYZ(hx + gap, hy, 0),
+    )
+    depth_dim.FamilyLabel = p_depth
+    fam_doc.Regenerate()
+
+    return "; ".join(
+        [
+            _flex_check(fam_doc, fm, p_width, w, extrusion, "X"),
+            _flex_check(fam_doc, fm, p_depth, d, extrusion, "Y"),
+        ]
+    )
+
+
+def _centering_step(fam_doc, extrusion, w, d, planes):
+    fm = fam_doc.FamilyManager
+    create = fam_doc.FamilyCreate
+    view = _plan_view(fam_doc)
+    center_lr, center_fb = _center_planes(fam_doc, [planes[s] for s in _SIDES])
+    if center_lr is None or center_fb is None:
+        raise RuntimeError("the template's centre reference planes were not found")
+
+    hx = w / 2.0
+    hy = d / 2.0
+    gap = max(w, d)
+    eq_x = _dimension(
+        create,
+        view,
+        [planes["left"].GetReference(), center_lr.GetReference(), planes["right"].GetReference()],
+        DB.XYZ(-hx, -hy - gap, 0),
+        DB.XYZ(hx, -hy - gap, 0),
+    )
+    eq_x.AreSegmentsEqual = True
+    eq_y = _dimension(
+        create,
+        view,
+        [planes["front"].GetReference(), center_fb.GetReference(), planes["back"].GetReference()],
+        DB.XYZ(hx + gap, -hy, 0),
+        DB.XYZ(hx + gap, hy, 0),
+    )
+    eq_y.AreSegmentsEqual = True
+    fam_doc.Regenerate()
+
+    return "; ".join(
+        [
+            _flex_check(fam_doc, fm, fm.get_Parameter("Width"), w, extrusion, "X", True),
+            _flex_check(fam_doc, fm, fm.get_Parameter("Depth"), d, extrusion, "Y", True),
+        ]
+    )
+
+
+# --- Saving and loading -----------------------------------------------------
+
+
+class _OverwriteFamily(DB.IFamilyLoadOptions):
+    def OnFamilyFound(self, familyInUse, overwriteParameterValues):
+        overwriteParameterValues.Value = True
+        return True
+
+    def OnSharedFamilyFound(self, sharedFamily, familyInUse, source, overwriteParameterValues):
+        source.Value = DB.FamilySource.Family
+        overwriteParameterValues.Value = True
+        return True
+
+
+def _load_into_project(fam_doc, doc):
+    """Load the family into doc. Returns (family, error_text)."""
+    options = _OverwriteFamily()
+    # Loading from a family document normally runs with no open transaction
+    # in the project. If Revit asks for one instead, retry inside one.
+    try:
+        return fam_doc.LoadFamily(doc, options), None
+    except Exception as first_error:
+        first = str(first_error) or type(first_error).__name__
+    t = DB.Transaction(doc, "Load family via MCP")
+    try:
+        t.Start()
+        family = fam_doc.LoadFamily(doc, options)
+        t.Commit()
+        return family, None
+    except Exception as second_error:
+        try:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
+        except Exception:
+            pass
+        second = str(second_error) or type(second_error).__name__
+        return None, "without a transaction: {}; inside a transaction: {}".format(first, second)
+
+
+# --- Routes -----------------------------------------------------------------
+
+
 def register_family_creation_routes(api):
     """Register all family-authoring routes with the API."""
 
     @api.route("/list_family_templates/", methods=["GET"])
     def list_family_templates(doc):
-        """List .rft family templates available on this machine.
-
-        Useful for discovering what template names exist before authoring a
-        family, since template availability varies by install/locale.
-        """
+        """List .rft family templates and the one create_parametric_box uses."""
         try:
             app = _get_app(doc)
-            path = None
-            try:
-                path = app.FamilyTemplatePath
-            except Exception:
-                path = None
-
-            templates = []
-            roots = [path] if path and os.path.isdir(path) else []
-            version = "2026"
-            try:
-                version = app.VersionNumber
-            except Exception:
-                pass
-            roots.append(r"C:\ProgramData\Autodesk\RVT {}\Family Templates".format(version))
-
-            seen = set()
-            for root in roots:
-                if not root or not os.path.isdir(root):
-                    continue
-                for dirpath, _dn, filenames in os.walk(root):
-                    for fn in filenames:
-                        if fn.lower().endswith(".rft"):
-                            full = os.path.join(dirpath, fn)
-                            if full not in seen:
-                                seen.add(full)
-                                templates.append(full)
-
+            paths = collect_template_paths(_template_roots(app))
             return routes.make_response(
                 data={
                     "status": "success",
-                    "family_template_path": path,
-                    "count": len(templates),
-                    "templates": sorted(templates)[:200],
+                    "tool_version": TOOL_VERSION,
+                    "selected_template": pick_generic_model_template(paths),
+                    "generic_model_templates": generic_model_candidates(paths, 20),
+                    "count": len(paths),
+                    "templates": sorted(paths)[:100],
                 }
             )
         except Exception as e:
             logger.error("list_family_templates failed: {}".format(str(e)))
-            return routes.make_response(
-                data={"error": str(e), "traceback": traceback.format_exc()},
-                status=500,
-            )
+            return _error(str(e) or type(e).__name__, 500, traceback=traceback.format_exc())
 
     @api.route("/create_parametric_box/", methods=["POST"])
     def create_parametric_box(doc, request):
-        """Author a NEW parametric box family (Generic Model, metric).
-
-        Creates a rectangular extrusion whose Width, Depth and Height are driven
-        by labeled family parameters, so the geometry flexes when the parameter
-        values change. Saves the .rfa to disk and optionally loads it into the
-        active project.
+        """Author a NEW box family (Generic Model, metric), save it and load it.
 
         Expected request data (all dimensions in MILLIMETRES):
         {
-            "family_name": "MCP_Parametric_Box",
-            "width": 600,
-            "depth": 400,
-            "height": 900,
-            "save_path": "C:\\\\Temp\\\\MCP_Parametric_Box.rfa",
+            "family_name": "TestBox",
+            "width": 600, "depth": 400, "height": 900,
+            "parametric": true,
             "load_into_project": true,
-            "parametric": true
+            "save_path": "optional absolute .rfa path",
+            "template_path": "optional absolute .rft path"
         }
         """
         try:
             app = _get_app(doc)
+            data = _parse_request(request)
+            if data is None:
+                return _error("No JSON object in the request body", 400)
 
-            # ---- Parse + validate request -------------------------------
-            if not request or not request.data:
-                return routes.make_response(
-                    data={"error": "No data provided"}, status=400
-                )
-            data = json.loads(request.data) if isinstance(request.data, str) else request.data
-            if not isinstance(data, dict):
-                return routes.make_response(
-                    data={"error": "Invalid data format - expected JSON object"},
-                    status=400,
-                )
-
-            family_name = data.get("family_name", "MCP_Parametric_Box")
+            family_name = _safe_file_name(data.get("family_name") or "MCP_Parametric_Box")
             width_mm = float(data.get("width", 600))
             depth_mm = float(data.get("depth", 400))
             height_mm = float(data.get("height", 900))
             parametric = bool(data.get("parametric", True))
             load_into_project = bool(data.get("load_into_project", True))
-            save_path = data.get("save_path")
+            for label, value in (("width", width_mm), ("depth", depth_mm), ("height", height_mm)):
+                if value <= 0:
+                    return _error("{} must be greater than 0".format(label), 400)
 
-            for label, val in (("width", width_mm), ("depth", depth_mm), ("height", height_mm)):
-                if val <= 0:
-                    return routes.make_response(
-                        data={"error": "{} must be greater than 0".format(label)},
-                        status=400,
-                    )
-
-            if not save_path:
-                save_path = os.path.join(
-                    os.environ.get("TEMP", r"C:\Temp"), "{}.rfa".format(family_name)
-                )
+            save_path = data.get("save_path") or os.path.join(
+                os.environ.get("TEMP", r"C:\Temp"), "{}.rfa".format(family_name)
+            )
             save_dir = os.path.dirname(save_path)
             if save_dir and not os.path.isdir(save_dir):
-                try:
-                    os.makedirs(save_dir)
-                except Exception as mkerr:
-                    return routes.make_response(
-                        data={"error": "Cannot create save dir {}: {}".format(save_dir, str(mkerr))},
-                        status=400,
+                os.makedirs(save_dir)
+
+            # ---- Template: exact file name, never a substring match -------
+            template = data.get("template_path")
+            if template:
+                if not os.path.isfile(template):
+                    return _error("template_path does not exist: {}".format(template), 400)
+            else:
+                paths = collect_template_paths(_template_roots(app))
+                template = pick_generic_model_template(paths)
+                if not template:
+                    return _error(
+                        "Metric Generic Model.rft was not found. Pass template_path.",
+                        404,
+                        generic_model_templates=generic_model_candidates(paths),
                     )
-
-            # ---- Locate a metric Generic Model template -----------------
-            template = _find_family_template(
-                app,
-                preferred_names=[
-                    "metric generic model",
-                    "generic model",
-                    "generic",
-                ],
-            )
-            if not template:
-                return routes.make_response(
-                    data={
-                        "error": "No family template (.rft) found. Call "
-                        "/list_family_templates/ to see what's installed, then "
-                        "pass an explicit template path.",
-                    },
-                    status=404,
+            if is_conceptual_template(template):
+                return _error(
+                    "{} is an adaptive or mass template; Revit does not allow a plain "
+                    "extrusion there. Use Metric Generic Model.rft.".format(os.path.basename(template)),
+                    400,
+                    template_used=template,
                 )
 
-            explicit_template = data.get("template_path")
-            if explicit_template and os.path.isfile(explicit_template):
-                template = explicit_template
-
-            logger.info("Creating family '{}' from template: {}".format(family_name, template))
-
-            # ---- Open a new family document -----------------------------
+            logger.info("Creating family '{}' from {}".format(family_name, template))
             fam_doc = app.NewFamilyDocument(template)
-            if not fam_doc:
-                return routes.make_response(
-                    data={"error": "NewFamilyDocument returned None for template {}".format(template)},
-                    status=500,
-                )
+            if fam_doc is None:
+                return _error("Revit could not open the template", 500, template_used=template)
 
             w = mm_to_ft(width_mm)
             d = mm_to_ft(depth_mm)
             h = mm_to_ft(height_mm)
-
-            warnings = []
-            created_params = []
-
-            t = DB.Transaction(fam_doc, "Author parametric box via MCP")
-            t.Start()
+            stages = []
+            box = {}
+            planes = {}
             try:
-                fm = fam_doc.FamilyManager
+                if not _run_stage(
+                    fam_doc, "core", lambda: _core_step(fam_doc, family_name, w, d, h, box), stages
+                ):
+                    return _error(
+                        "Could not create the box: {}".format(stages[-1].get("error")),
+                        500,
+                        template_used=template,
+                        stages=stages,
+                    )
+                extrusion = box["extrusion"]
 
-                # ---- Build the rectangular profile on the XY plane ------
-                # Centred on the origin so the extrusion flexes symmetrically.
-                hx = w / 2.0
-                hy = d / 2.0
-                p0 = DB.XYZ(-hx, -hy, 0)
-                p1 = DB.XYZ(hx, -hy, 0)
-                p2 = DB.XYZ(hx, hy, 0)
-                p3 = DB.XYZ(-hx, hy, 0)
-
-                curves = DB.CurveArray()
-                curves.Append(DB.Line.CreateBound(p0, p1))
-                curves.Append(DB.Line.CreateBound(p1, p2))
-                curves.Append(DB.Line.CreateBound(p2, p3))
-                curves.Append(DB.Line.CreateBound(p3, p0))
-
-                profile = DB.CurveArrArray()
-                profile.Append(curves)
-
-                # Sketch plane on the family's XY work plane (z = 0)
-                origin = DB.XYZ(0, 0, 0)
-                normal = DB.XYZ(0, 0, 1)
-                plane = DB.Plane.CreateByNormalAndOrigin(normal, origin)
-                sketch_plane = DB.SketchPlane.Create(fam_doc, plane)
-
-                # Extrude upward by the height
-                extrusion = fam_doc.FamilyCreate.NewExtrusion(
-                    True, profile, sketch_plane, h
-                )
-                fam_doc.Regenerate()
-
-                result = {
-                    "status": "success",
-                    "family_name": family_name,
-                    "template_used": template,
-                    "dimensions_mm": {
-                        "width": width_mm,
-                        "depth": depth_mm,
-                        "height": height_mm,
-                    },
-                    "parametric": parametric,
-                }
-
-                # A brand-new family document created from a template has NO
-                # family type yet. FamilyManager.Set() sets a value for the
-                # CURRENT type, so without a type it throws "There is no current
-                # type." Create one before adding/setting any parameters. This
-                # is required even for non-parametric families so the .rfa is
-                # valid and loadable.
-                try:
-                    if fm.CurrentType is None:
-                        fm.NewType(family_name)
-                except Exception as nte:
-                    try:
-                        fm.NewType(family_name)
-                    except Exception as nte2:
-                        warnings.append(
-                            "NewType failed ({} / {}); parameter values may not set.".format(
-                                str(nte), str(nte2)
-                            )
-                        )
-
-                # ---- Add parameters + labeled dimensions ----------------
+                flex = "off"
                 if parametric:
-                    length_spec = _length_type_id()
-                    group = DB.GroupTypeId.Geometry if hasattr(DB, "GroupTypeId") else DB.BuiltInParameterGroup.PG_GEOMETRY
+                    flex = {"Height": "static", "Width": "static", "Depth": "static", "centered": False}
+                    if _run_stage(fam_doc, "height", lambda: _height_step(fam_doc, extrusion, h), stages):
+                        flex["Height"] = "flexes"
+                    if _run_stage(
+                        fam_doc,
+                        "width_depth",
+                        lambda: _width_depth_step(fam_doc, extrusion, w, d, planes),
+                        stages,
+                    ):
+                        flex["Width"] = "flexes"
+                        flex["Depth"] = "flexes"
+                        if _run_stage(
+                            fam_doc,
+                            "centering",
+                            lambda: _centering_step(fam_doc, extrusion, w, d, planes),
+                            stages,
+                        ):
+                            flex["centered"] = True
 
-                    def add_len_param(name):
-                        try:
-                            p = fm.AddParameter(name, group, length_spec, False)
-                            created_params.append(name)
-                            return p
-                        except Exception as pe:
-                            warnings.append("AddParameter '{}' failed: {}".format(name, str(pe)))
-                            return None
+                warnings = []
+                for entry in stages:
+                    if not entry["ok"]:
+                        warnings.append("{} step failed: {}".format(entry["stage"], entry.get("error")))
 
-                    p_width = add_len_param("Width")
-                    p_depth = add_len_param("Depth")
-                    p_height = add_len_param("Height")
+                saved_to = None
+                try:
+                    save_options = DB.SaveAsOptions()
+                    save_options.OverwriteExistingFile = True
+                    fam_doc.SaveAs(save_path, save_options)
+                    saved_to = save_path
+                except Exception as save_error:
+                    warnings.append("Saving failed: {}".format(str(save_error)))
 
-                    # Set default parameter values (internal units = feet)
-                    for p, val in ((p_width, w), (p_depth, d), (p_height, h)):
-                        if p is not None:
-                            try:
-                                fm.Set(p, val)
-                            except Exception as se:
-                                warnings.append("Set value failed for {}: {}".format(p.Definition.Name, str(se)))
-
-                    # Dimension + label the extrusion height.
-                    # The extrusion exposes top/bottom via its parameters; the
-                    # most robust height driver is the extrusion's own
-                    # EndOffset, associated with the Height parameter.
-                    if p_height is not None:
-                        try:
-                            end_param = extrusion.get_Parameter(
-                                DB.BuiltInParameter.EXTRUSION_END_PARAM
-                            )
-                            if end_param is not None:
-                                fm.AssociateElementParameterToFamilyParameter(
-                                    end_param, p_height
-                                )
-                            else:
-                                warnings.append("Could not get extrusion END param to drive Height.")
-                        except Exception as he:
-                            warnings.append("Associating Height failed: {}".format(str(he)))
-
-                    # Width/Depth driving requires labeled sketch dimensions,
-                    # which need reference planes locked to the profile. That
-                    # is attempted here but is the most fragile step; if it
-                    # fails we keep the family valid and report a warning so
-                    # the box is still usable (static W/D, flexing H).
-                    try:
-                        _label_plan_dimensions(
-                            fam_doc, extrusion, fm, p_width, p_depth, hx, hy, warnings
-                        )
-                    except Exception as pde:
-                        warnings.append(
-                            "Plan (Width/Depth) labeling failed, geometry kept static in-plane: {}".format(str(pde))
-                        )
-
-                    result["parameters_created"] = created_params
-
-                    # ---- Flex test ------------------------------------
-                    # Change each parameter, regenerate, confirm no throw.
-                    try:
-                        flex = []
-                        for p, base_val in ((p_width, w), (p_depth, d), (p_height, h)):
-                            if p is None:
-                                continue
-                            fm.Set(p, base_val * 1.25)
-                            fam_doc.Regenerate()
-                            fm.Set(p, base_val)  # restore
-                            fam_doc.Regenerate()
-                            flex.append(p.Definition.Name)
-                        result["flex_tested"] = flex
-                    except Exception as fe:
-                        warnings.append("Flex test raised: {}".format(str(fe)))
-
-                t.Commit()
-            except Exception as tx_error:
-                if t.HasStarted() and not t.HasEnded():
-                    t.RollBack()
-                # Close the orphaned family doc so Revit isn't left with it open
+                loaded = False
+                family_in_project = None
+                if load_into_project and doc is not None:
+                    family, load_error = _load_into_project(fam_doc, doc)
+                    if family is not None:
+                        loaded = True
+                        family_in_project = family.Name
+                    else:
+                        warnings.append("Loading into the project failed: {}".format(load_error))
+            finally:
                 try:
                     fam_doc.Close(False)
                 except Exception:
                     pass
-                return routes.make_response(
-                    data={
-                        "error": "Family authoring failed: {}".format(str(tx_error)),
-                        "traceback": traceback.format_exc(),
-                        "hint": "NewExtrusion / parameter association is the usual "
-                        "culprit. Check the template is a Generic Model .rft.",
-                    },
-                    status=500,
-                )
 
-            # ---- Save the .rfa ------------------------------------------
-            try:
-                save_opts = DB.SaveAsOptions()
-                save_opts.OverwriteExistingFile = True
-                fam_doc.SaveAs(save_path, save_opts)
-                result["saved_to"] = save_path
-            except Exception as save_err:
-                warnings.append("SaveAs failed: {}".format(str(save_err)))
-                result["saved_to"] = None
+            done = saved_to is not None and (loaded or not load_into_project)
+            if parametric:
+                flexing = [k for k in ("Height", "Width", "Depth") if flex[k] == "flexes"]
+                flex_text = ", ".join(flexing) + " flex" if flexing else "nothing flexes"
+            else:
+                flex_text = "parametric off"
+            summary = "{} {:.0f} x {:.0f} x {:.0f} mm: {}; saved: {}; loaded into project: {}.".format(
+                family_name, width_mm, depth_mm, height_mm, flex_text,
+                "yes" if saved_to else "no", "yes" if loaded else "no",
+            )
 
-            # ---- Optionally load into the active project ----------------
-            loaded = False
-            if load_into_project and doc is not None:
-                try:
-                    class _LoadOpts(DB.IFamilyLoadOptions):
-                        def OnFamilyFound(self, familyInUse, overwriteParameterValues):
-                            overwriteParameterValues.Value = True
-                            return True
-
-                        def OnSharedFamilyFound(
-                            self, sharedFamily, familyInUse, source, overwriteParameterValues
-                        ):
-                            source.Value = DB.FamilySource.Family
-                            overwriteParameterValues.Value = True
-                            return True
-
-                    lt = DB.Transaction(doc, "Load MCP family into project")
-                    lt.Start()
-                    try:
-                        loaded = fam_doc.LoadFamily(doc, _LoadOpts()) is not None
-                        lt.Commit()
-                    except Exception:
-                        if lt.HasStarted() and not lt.HasEnded():
-                            lt.RollBack()
-                        raise
-                except Exception as load_err:
-                    warnings.append("LoadFamily into project failed: {}".format(str(load_err)))
-
-            result["loaded_into_project"] = loaded
-
-            # Close the family document (we have it saved on disk)
-            try:
-                fam_doc.Close(False)
-            except Exception:
-                pass
-
+            result = {
+                "status": "success" if done else "partial",
+                "summary": summary,
+                "tool_version": TOOL_VERSION,
+                "family_name": family_name,
+                "family_in_project": family_in_project,
+                "template_used": template,
+                "size_mm": {"width": width_mm, "depth": depth_mm, "height": height_mm},
+                "origin": "centre of the bottom face",
+                "parametric": flex,
+                "saved_to": saved_to,
+                "loaded_into_project": loaded,
+                "stages": stages,
+            }
             if warnings:
                 result["warnings"] = warnings
-
             return routes.make_response(data=result)
 
         except Exception as e:
             logger.error("create_parametric_box failed: {}".format(str(e)))
-            return routes.make_response(
-                data={"error": str(e), "traceback": traceback.format_exc()},
-                status=500,
-            )
+            return _error(str(e) or type(e).__name__, 500, traceback=traceback.format_exc())
 
     logger.info("Family creation routes registered successfully")
-
-
-def _label_plan_dimensions(fam_doc, extrusion, fm, p_width, p_depth, hx, hy, warnings):
-    """Attempt to create and label Width/Depth dimensions in the plan view.
-
-    This locks the extrusion's side faces to reference planes dimensioned and
-    labeled with the Width/Depth parameters. It is intentionally defensive:
-    any failure appends a warning rather than aborting the whole family, so the
-    box remains a valid (if partially static) family.
-
-    This is the single most fragile part of API family authoring. It is kept
-    separate so it can be iterated on without risking the core geometry.
-    """
-    # Find a plan view inside the family document to host the dimensions.
-    plan_view = None
-    try:
-        views = DB.FilteredElementCollector(fam_doc).OfClass(DB.ViewPlan).ToElements()
-        for v in views:
-            if not v.IsTemplate:
-                plan_view = v
-                break
-    except Exception as ve:
-        warnings.append("Could not find a plan view for dimensioning: {}".format(str(ve)))
-        return
-
-    if plan_view is None:
-        warnings.append("No plan view available; Width/Depth left static.")
-        return
-
-    # Grab the extrusion's planar faces to dimension between. We pick the two
-    # faces whose normals point along +X/-X (width) and +Y/-Y (depth).
-    try:
-        opts = DB.Options()
-        opts.ComputeReferences = True
-        opts.View = plan_view
-        geom = extrusion.get_Geometry(opts)
-    except Exception as ge:
-        warnings.append("Could not read extrusion geometry for refs: {}".format(str(ge)))
-        return
-
-    x_refs = []
-    y_refs = []
-    try:
-        for gobj in geom:
-            solid = gobj if isinstance(gobj, DB.Solid) else None
-            if solid is None:
-                continue
-            for face in solid.Faces:
-                try:
-                    n = face.ComputeNormal(DB.UV(0.5, 0.5))
-                except Exception:
-                    continue
-                if abs(abs(n.X) - 1.0) < 1e-6:
-                    x_refs.append(face.Reference)
-                elif abs(abs(n.Y) - 1.0) < 1e-6:
-                    y_refs.append(face.Reference)
-    except Exception as fe:
-        warnings.append("Face reference extraction failed: {}".format(str(fe)))
-        return
-
-    # Width dimension: between the two X-normal faces, labeled with Width.
-    if p_width is not None and len(x_refs) >= 2:
-        try:
-            ra = DB.ReferenceArray()
-            ra.Append(x_refs[0])
-            ra.Append(x_refs[1])
-            line = DB.Line.CreateBound(DB.XYZ(-hx, 0, 0), DB.XYZ(hx, 0, 0))
-            dim = fam_doc.FamilyCreate.NewDimension(plan_view, line, ra)
-            dim.FamilyLabel = p_width
-        except Exception as we:
-            warnings.append("Width dimension/label failed: {}".format(str(we)))
-    else:
-        warnings.append("Not enough X-face references to label Width.")
-
-    # Depth dimension: between the two Y-normal faces, labeled with Depth.
-    if p_depth is not None and len(y_refs) >= 2:
-        try:
-            ra = DB.ReferenceArray()
-            ra.Append(y_refs[0])
-            ra.Append(y_refs[1])
-            line = DB.Line.CreateBound(DB.XYZ(0, -hy, 0), DB.XYZ(0, hy, 0))
-            dim = fam_doc.FamilyCreate.NewDimension(plan_view, line, ra)
-            dim.FamilyLabel = p_depth
-        except Exception as de:
-            warnings.append("Depth dimension/label failed: {}".format(str(de)))
-    else:
-        warnings.append("Not enough Y-face references to label Depth.")

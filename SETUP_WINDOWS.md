@@ -1,89 +1,62 @@
-# Windows Setup — Revit 2026 + pyRevit + Claude Desktop (metric)
+# Windows Setup: Revit 2026 + pyRevit + Claude Desktop (metric)
 
-This guide wires up: **Claude Desktop → MCP server (via `uv`) → pyRevit Routes → Revit 2026**,
-so Claude can read your model, place families, and **author new parametric family (`.rfa`) files**.
+This wires up **Claude Desktop → MCP server (via `uv`) → pyRevit Routes → Revit 2026**,
+so Claude can read and change your model and author new family (`.rfa`) files.
 
-It is written for a machine where the Windows user folder is `C:\Users\User`.
-If your username differs, substitute your own path everywhere you see `C:\Users\User`.
+Paths below assume the Windows user folder `C:\Users\User` and this layout:
 
----
-
-## 0. Prerequisites (you already have these)
-
-- [x] Revit 2026 installed and licensed
-- [x] pyRevit 7.0.1 installed
-- [x] `uv` installed (verify in a **fresh** PowerShell: `uv --version`)
-- [x] Claude Desktop installed (free plan is fine to start)
-
----
-
-## 1. Get this repo onto your PC
-
-In PowerShell:
-
-```powershell
-cd $HOME\Documents
-git clone https://github.com/torgusonyan/revit-mcp-python.git
-cd revit-mcp-python
+```
+C:\Users\User\Documents\Revit_MCP\                      <- registered in pyRevit
+C:\Users\User\Documents\Revit_MCP\revit-mcp-python.extension\   <- this repo
 ```
 
-You now have the project at: `C:\Users\User\Documents\revit-mcp-python`
+---
+
+## 0. Prerequisites
+
+- Revit 2026, installed and licensed
+- pyRevit 7.0.1
+- `uv` (check in a new terminal: `uv --version`)
+- Git for Windows (Git Bash)
+- Claude Desktop (the free plan works but runs out of messages quickly)
 
 ---
 
-## 2. Install the pyRevit extension (the Revit side)
+## 1. Get the repo
 
-pyRevit loads an extension from a folder whose name ends in `.extension`. This repo
-*is* that extension's contents, so we register its folder as a **custom extension**.
+In Git Bash:
 
-1. Open **Revit 2026** and open (or start) a project document.
-2. Go to the **pyRevit** tab → **Settings**.
-3. Under **Custom Extension Directories**, click **Add Folder** and select the folder
-   that *contains* this repo — i.e. `C:\Users\User\Documents` — **not** the repo folder
-   itself. (pyRevit scans a directory for `*.extension` folders.)
-   - Because this repo folder is named `revit-mcp-python` (no `.extension` suffix),
-     do **one** of these so pyRevit recognizes it:
-     - **Option A (simplest):** rename the folder to `revit-mcp-python.extension`, then
-       add `C:\Users\User\Documents` as the custom extension directory.
-     - **Option B:** add the repo folder directly if your pyRevit version accepts a
-       direct extension path.
-4. Click **Save Settings**, then **Reload** pyRevit (pyRevit tab → Reload). Restart
-   Revit if the extension doesn't appear.
+```bash
+mkdir -p ~/Documents/Revit_MCP && cd ~/Documents/Revit_MCP
+git clone --branch feat/parametric-family-authoring https://github.com/torgusonyan/revit-mcp-python.git revit-mcp-python.extension
+```
 
-### Activate the Routes server
+pyRevit only loads folders whose name ends in `.extension`, so the clone goes
+straight into `revit-mcp-python.extension`.
 
-1. pyRevit tab → **Settings** → **Routes**.
-2. Enable **Routes Server**.
-3. Save and reload. pyRevit now listens on `http://localhost:48884/`.
+## 2. Register the extension and turn on Routes
 
----
+1. Open Revit 2026 and open a project.
+2. pyRevit tab → **Settings** → **Custom Extension Directories** → **Add Folder** →
+   select `C:\Users\User\Documents\Revit_MCP`. Register the folder that *contains*
+   the `.extension` folder, not the `.extension` folder itself.
+3. In the same Settings window → **Routes** → enable **Routes Server**.
+4. **Save Settings**, then close Revit completely and reopen it.
 
-## 3. Prove the Revit side works (before touching Claude)
+## 3. Check the Revit side
 
-With Revit open and a document loaded, open this URL in your browser:
+With a project open, open this in a browser:
 
 ```
 http://localhost:48884/revit_mcp/status/
 ```
 
-You should see something like:
+Expected: `{"status": "active", "health": "healthy", ...}` with your model's name.
 
-```json
-{"status": "active", "health": "healthy", "revit_available": true,
- "document_title": "YourModelName", "api_name": "revit_mcp"}
-```
+## 4. Connect Claude Desktop
 
-If you see that, **the hardest part is done** — Revit is listening. If not, see
-Troubleshooting below.
-
----
-
-## 4. Connect Claude Desktop (the client side)
-
-1. Open **Claude Desktop** → **Settings** → **Developer** → **Edit Config**.
-   This opens `claude_desktop_config.json`.
-2. Paste this (merge into any existing `mcpServers`). Adjust the path if you cloned
-   elsewhere:
+Claude Desktop → **Settings** → **Developer** → **Edit Config** opens the folder with
+`claude_desktop_config.json`. Open that file in Notepad and set it to:
 
 ```json
 {
@@ -92,84 +65,83 @@ Troubleshooting below.
       "command": "C:\\Users\\User\\.local\\bin\\uv.exe",
       "args": [
         "run",
-        "--with",
-        "mcp[cli]<2",
-        "--with",
-        "httpx",
+        "--directory",
+        "C:\\Users\\User\\Documents\\Revit_MCP\\revit-mcp-python.extension",
         "mcp",
         "run",
-        "C:\\Users\\User\\Documents\\Revit_MCP\\revit-mcp-python.extension\\main.py"
+        "main.py"
       ]
     }
   }
 }
 ```
 
-Two important details learned from real setup:
-- **Use the full path to `uv.exe`** (`C:\\Users\\User\\.local\\bin\\uv.exe`), not just `"uv"` —
-  Claude Desktop launches with a limited PATH and often cannot find bare `uv`.
-- **Pin `mcp[cli]<2`** — `main.py` uses the v1 API (`mcp.server.fastmcp.FastMCP`).
-  mcp 2.x renamed `FastMCP` to `MCPServer` and breaks the code, so cap below v2.
-- The `main.py` path includes the `.extension` folder name; match your actual folder.
+If the file already lists other servers, add only the `"Revit Connector"` block.
 
-3. Save the file and **fully quit and reopen Claude Desktop** (use the tray icon →
-   Quit, not just the window X).
+- Use the full path to `uv.exe`. Claude Desktop starts with a short PATH and often
+  can't find a bare `uv`.
+- `--directory` makes `uv` use this repo's `pyproject.toml`, which pins `mcp<2`.
+  mcp 2.x renamed `FastMCP` and breaks `main.py`.
 
-### If Claude says it can't find `uv`
+Then quit Claude completely (Ctrl+Shift+Esc → Claude → **End task**) and reopen it.
+Settings → Desktop app → Extensions should show **Revit Connector: Running**.
 
-Claude launches `uv` from the system PATH. If it fails, replace `"command": "uv"`
-with the full path to `uv.exe`:
+---
 
-```json
-      "command": "C:\\Users\\User\\.local\\bin\\uv.exe",
+## Updating
+
+Revit loads the route code once at startup, so every update needs a Revit restart.
+
+```bash
+cd ~/Documents/Revit_MCP/revit-mcp-python.extension
+git fetch origin
+git reset --hard origin/feat/parametric-family-authoring
 ```
 
----
+This makes the folder match GitHub exactly: it discards local edits to files in the
+repo and finishes any stuck merge, with no editor popping up. It leaves `.venv` and
+your Claude config alone. Then close Revit completely and reopen it.
 
-## 5. Test end to end
-
-In a new Claude Desktop chat (make sure Revit is open with a document):
-
-1. Ask: **"Check the Revit status."** → it should call `get_revit_status` and report healthy.
-2. Ask: **"List the family templates available."** → confirms family authoring can find a `.rft`.
-3. Ask: **"Create a parametric box family 600 x 400 x 900 mm named TestBox and load it into the project."**
-   → it should author the `.rfa`, save it (to `%TEMP%` by default), and load it in.
+Family-tool replies include `"tool_version"`, so you can tell the new code is running.
 
 ---
 
-## Units
+## What Claude can do
 
-All family-creation tools take **millimetres**. Revit stores lengths internally in
-feet; the server converts for you. You never pass feet.
+- **Change anything:** `execute_revit_code` runs Revit API (IronPython 2.7) code inside
+  Revit, so Claude can edit parameters, walls, views, sheets and families.
+  - By default the code runs inside one transaction. Code that calls `EditFamily`,
+    `LoadFamily` or `NewFamilyDocument` needs `use_transaction=false`.
+  - Revit warnings are dismissed automatically and listed in the reply; on an error
+    the whole call is rolled back. Committed changes can be undone with Ctrl+Z.
+  - Save a copy of your project before asking for big edits.
+- **Read the model:** status, model info, levels, views, current view elements.
+- **Place families:** `place_family`, `list_families`, `list_family_categories`.
+- **Create a parametric box family:** `create_parametric_box` (millimetres). The reply's
+  `parametric` field says which of Width/Depth/Height really flex.
+
+Quick test without Claude (Git Bash, Revit open):
+
+```bash
+curl.exe -s --max-time 180 -X POST http://localhost:48884/revit_mcp/create_parametric_box/ -H "Content-Type: application/json" -d "{\"family_name\":\"TestBox\",\"width\":600,\"depth\":400,\"height\":900}"
+```
 
 ---
 
 ## Troubleshooting
 
-- **`status/` URL fails / connection refused** → Routes Server not enabled, or no
-  document open, or Revit not running. Re-check step 2's Routes activation.
-- **Extension doesn't show in pyRevit** → folder must end in `.extension` (Option A),
-  and the *parent* directory is the one registered. Reload pyRevit / restart Revit.
-- **Claude shows no Revit tools** → config path wrong, or Claude not fully restarted,
-  or `uv` not on PATH (use full `uv.exe` path).
-- **`create_parametric_box` can't find a template** → run the `list_family_templates`
-  tool, copy a Generic Model `.rft` path, and pass it as `template_path`.
-- **Width/Depth reported static in warnings** → the box still works and Height flexes;
-  in-plane labeling is the fragile step and we iterate on it separately. Report the
-  warning text back and it can be refined.
-
----
-
-## What's included
-
-- `get_revit_status`, model info, views, levels — read/inspect the model
-- `place_family`, `list_families`, `list_family_categories` — place existing families
-- `color_splash` — visualize by parameter
-- `execute_revit_code` — run IronPython in Revit (great for prototyping new tools)
-- **`create_parametric_box`, `list_family_templates`** — author NEW parametric `.rfa`
-  families (added for this project)
+- **Status URL says "Route does not exist"** → the extension isn't loaded. Check that
+  the registered folder is `...\Revit_MCP` (the parent) and the extension is enabled,
+  then restart Revit.
+- **"Revit did not answer within … seconds"** → Revit is waiting on a dialog box, which
+  can be hidden behind other windows. Switch to Revit, close the dialog, try again.
+- **"cannot reach Revit"** → Revit is closed, no project is open, or Routes is off.
+- **Claude shows "Failed" for Revit Connector** → click **View logs**. Common causes: the
+  `uv.exe` path or the `--directory` path is wrong.
+- **`create_parametric_box` errors** → run `list_family_templates` and check
+  `selected_template`; pass a different `.rft` as `template_path` if needed.
 
 ## Security note
 
-The pyRevit Routes API has **no authentication** and listens on localhost. Keep it to
-your own machine; don't expose port 48884 to a network.
+The pyRevit Routes API has no authentication and listens on localhost, and
+`execute_revit_code` runs any code it receives. Keep port 48884 on your own machine.
